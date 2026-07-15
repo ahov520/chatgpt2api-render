@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from threading import Event, Thread
 
@@ -81,8 +82,17 @@ def sanitize_sub2api_servers(servers: list[dict]) -> list[dict]:
 
 def start_limited_account_watcher(stop_event: Event) -> Thread:
     interval_seconds = config.refresh_account_interval_minute * 60
+    try:
+        initial_delay_seconds = max(
+            0,
+            int(os.getenv("CHATGPT2API_WATCHER_INITIAL_DELAY_SECONDS", "30")),
+        )
+    except ValueError:
+        initial_delay_seconds = 30
 
     def worker() -> None:
+        if stop_event.wait(initial_delay_seconds):
+            return
         while not stop_event.is_set():
             try:
                 limited_tokens = account_service.list_limited_tokens()

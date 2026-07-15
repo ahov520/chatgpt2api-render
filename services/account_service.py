@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import secrets
 import time
 import uuid
@@ -1476,7 +1477,11 @@ class AccountService:
 
         refreshed = 0
         errors = []
-        max_workers = min(10, len(access_tokens))
+        try:
+            configured_workers = int(os.getenv("CHATGPT2API_REFRESH_MAX_WORKERS", "2"))
+        except ValueError:
+            configured_workers = 2
+        max_workers = min(max(1, configured_workers), len(access_tokens))
 
         if progress_id:
             self.init_refresh_progress(progress_id, len(access_tokens))
