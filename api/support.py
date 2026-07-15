@@ -89,8 +89,13 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
         )
     except ValueError:
         initial_delay_seconds = 30
+    try:
+        batch_size = max(1, int(os.getenv("CHATGPT2API_WATCHER_BATCH_SIZE", "2")))
+    except ValueError:
+        batch_size = 2
 
     def worker() -> None:
+        cursor = 0
         if stop_event.wait(initial_delay_seconds):
             return
         while not stop_event.is_set():
@@ -99,12 +104,26 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
                 normal_tokens = account_service.list_normal_tokens()
                 expiring_tokens = account_service.list_expiring_access_tokens()
                 keepalive_tokens = account_service.list_refresh_token_keepalive_tokens()
-                tokens = list(dict.fromkeys([*limited_tokens, *normal_tokens, *expiring_tokens]))
+                expiring_tokens = list(dict.fromkeys(expiring_tokens))
+                remaining_candidates = list(dict.fromkeys([*limited_tokens, *normal_tokens]))
                 expiring_token_set = set(expiring_tokens)
+                remaining_candidates = [
+                    token for token in remaining_candidates if token not in expiring_token_set
+                ]
+                tokens = expiring_tokens[:batch_size]
+                available_slots = max(0, batch_size - len(tokens))
+                if available_slots and remaining_candidates:
+                    start = cursor % len(remaining_candidates)
+                    take = min(available_slots, len(remaining_candidates))
+                    tokens.extend(
+                        remaining_candidates[(start + offset) % len(remaining_candidates)]
+                        for offset in range(take)
+                    )
+                    cursor = (start + take) % len(remaining_candidates)
                 keepalive_tokens = [token for token in keepalive_tokens if token not in expiring_token_set]
                 if tokens:
                     print(
-                        "[account-watcher] checking "
+                        f"[account-watcher] checking {len(tokens)} accounts from "
                         f"{len(limited_tokens)} limited accounts, "
                         f"{len(normal_tokens)} normal accounts, "
                         f"{len(expiring_tokens)} expiring access tokens"

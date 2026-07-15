@@ -9,7 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Condition, Lock, Thread
+from threading import BoundedSemaphore, Condition, Lock, Thread
 from typing import Any
 from urllib.parse import urlencode
 
@@ -51,6 +51,12 @@ class AccountService:
         self.storage = storage_backend
         self._lock = Lock()
         self._token_refresh_lock = Lock()
+        try:
+            refresh_max_workers = int(os.getenv("CHATGPT2API_REFRESH_MAX_WORKERS", "2"))
+        except ValueError:
+            refresh_max_workers = 2
+        self._refresh_max_workers = max(1, refresh_max_workers)
+        self._refresh_semaphore = BoundedSemaphore(self._refresh_max_workers)
         self._image_slot_condition = Condition(self._lock)
         self._index = 0
         self._accounts = self._load_accounts()
@@ -1461,6 +1467,15 @@ class AccountService:
         with self._relogin_progress_lock:
             self._relogin_progress.pop(progress_id, None)
 
+    def _fetch_remote_info_limited(
+        self,
+        access_token: str,
+        event: str,
+        defer_invalid_removal: bool,
+    ) -> dict[str, Any] | None:
+        with self._refresh_semaphore:
+            return self.fetch_remote_info(access_token, event, defer_invalid_removal)
+
     def refresh_accounts(
         self,
         access_tokens: list[str],
@@ -1477,11 +1492,7 @@ class AccountService:
 
         refreshed = 0
         errors = []
-        try:
-            configured_workers = int(os.getenv("CHATGPT2API_REFRESH_MAX_WORKERS", "2"))
-        except ValueError:
-            configured_workers = 2
-        max_workers = min(max(1, configured_workers), len(access_tokens))
+        max_workers = min(self._refresh_max_workers, len(access_tokens))
 
         if progress_id:
             self.init_refresh_progress(progress_id, len(access_tokens))
@@ -1489,7 +1500,12 @@ class AccountService:
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
             futures = {
-                executor.submit(self.fetch_remote_info, token, "refresh_accounts", defer_invalid_removal): token
+                executor.submit(
+                    self._fetch_remote_info_limited,
+                    token,
+                    "refresh_accounts",
+                    defer_invalid_removal,
+                ): token
                 for token in access_tokens
             }
             for future in as_completed(futures):
