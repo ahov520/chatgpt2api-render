@@ -4,6 +4,7 @@ import json
 import shutil
 import tempfile
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from git import Repo
@@ -29,6 +30,8 @@ class GitStorageBackend(StorageBackend):
         self.branch = branch
         self.file_path = file_path
         self.auth_keys_file_path = auth_keys_file_path
+        self._lock = RLock()
+        self._known_accounts: list[dict[str, Any]] = []
         
         # 本地缓存目录
         if local_cache_dir is None:
@@ -85,7 +88,10 @@ class GitStorageBackend(StorageBackend):
     def load_accounts(self) -> list[dict[str, Any]]:
         """从 Git 仓库加载账号数据"""
         try:
-            return self._load_json_file(self.file_path)
+            with self._lock:
+                accounts = self._load_json_file(self.file_path)
+                self._known_accounts = [dict(item) for item in accounts]
+                return accounts
         except Exception as e:
             print(f"[git-storage] load failed: {e}")
             raise
@@ -93,7 +99,26 @@ class GitStorageBackend(StorageBackend):
     def save_accounts(self, accounts: list[dict[str, Any]]) -> None:
         """保存账号数据到 Git 仓库"""
         try:
-            self._save_json_file(self.file_path, accounts, "Update accounts data")
+            with self._lock:
+                for attempt in range(3):
+                    try:
+                        remote_accounts = self._load_json_file(self.file_path)
+                        merged_accounts = self._merge_account_snapshots(
+                            self._known_accounts,
+                            remote_accounts,
+                            accounts,
+                        )
+                        self._save_json_file(
+                            self.file_path,
+                            merged_accounts,
+                            "Update accounts data",
+                        )
+                        self._known_accounts = [dict(item) for item in accounts]
+                        return
+                    except GitCommandError:
+                        if attempt >= 2:
+                            raise
+                        self._discard_cache()
         except Exception as e:
             print(f"[git-storage] save failed: {e}")
             raise e
@@ -101,7 +126,8 @@ class GitStorageBackend(StorageBackend):
     def load_auth_keys(self) -> list[dict[str, Any]]:
         """从 Git 仓库加载鉴权密钥数据"""
         try:
-            data = self._load_json_value(self.auth_keys_file_path)
+            with self._lock:
+                data = self._load_json_value(self.auth_keys_file_path)
             if isinstance(data, dict):
                 data = data.get("items")
             return data if isinstance(data, list) else []
@@ -112,7 +138,12 @@ class GitStorageBackend(StorageBackend):
     def save_auth_keys(self, auth_keys: list[dict[str, Any]]) -> None:
         """保存鉴权密钥数据到 Git 仓库"""
         try:
-            self._save_json_file(self.auth_keys_file_path, {"items": auth_keys}, "Update auth keys data")
+            with self._lock:
+                self._save_json_file(
+                    self.auth_keys_file_path,
+                    {"items": auth_keys},
+                    "Update auth keys data",
+                )
         except Exception as e:
             print(f"[git-storage] save failed: {e}")
             raise e
@@ -128,6 +159,38 @@ class GitStorageBackend(StorageBackend):
             return None
         return json.loads(file_full_path.read_text(encoding="utf-8"))
 
+    @staticmethod
+    def _account_map(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
+        for item in items:
+            token = str(item.get("access_token") or "").strip()
+            if token:
+                result[token] = dict(item)
+        return result
+
+    @classmethod
+    def _merge_account_snapshots(
+        cls,
+        known_items: list[dict[str, Any]],
+        remote_items: list[dict[str, Any]],
+        incoming_items: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        known = cls._account_map(known_items)
+        remote = cls._account_map(remote_items)
+        incoming = cls._account_map(incoming_items)
+
+        for token in known.keys() - incoming.keys():
+            remote.pop(token, None)
+        for token, item in incoming.items():
+            if token not in known or item != known[token]:
+                remote[token] = item
+        return list(remote.values())
+
+    def _discard_cache(self) -> None:
+        repo_path = self.local_cache_dir / "repo"
+        if repo_path.exists():
+            shutil.rmtree(repo_path)
+
     def _save_json_file(self, file_path: str, items: Any, message: str) -> None:
         repo = self._clone_or_pull()
         file_full_path = Path(repo.working_dir) / file_path
@@ -139,12 +202,25 @@ class GitStorageBackend(StorageBackend):
         repo.index.add([file_path])
         if repo.is_dirty():
             repo.index.commit(message)
-            repo.remote("origin").push(self.branch)
+            push_results = repo.remote("origin").push(self.branch)
+            failures = [
+                result
+                for result in push_results
+                if result.flags
+                & (result.ERROR | result.REJECTED | result.REMOTE_REJECTED | result.REMOTE_FAILURE)
+            ]
+            if failures:
+                raise GitCommandError(
+                    "git push",
+                    1,
+                    stderr="; ".join(result.summary for result in failures),
+                )
 
     def health_check(self) -> dict[str, Any]:
         """健康检查"""
         try:
-            repo = self._clone_or_pull()
+            with self._lock:
+                repo = self._clone_or_pull()
             return {
                 "status": "healthy",
                 "backend": "git",

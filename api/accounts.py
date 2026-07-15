@@ -230,12 +230,18 @@ def create_router() -> APIRouter:
                 result["skipped"] = int(result.get("skipped") or 0) + int(extra_result.get("skipped") or 0)
         else:
             result = account_service.add_accounts(tokens)
-        refresh_result = account_service.refresh_accounts(tokens)
+        async def _refresh_imported_accounts():
+            try:
+                await run_in_threadpool(account_service.refresh_accounts, tokens)
+            except Exception as exc:
+                print(f"[account-import] background refresh failed: {exc}")
+
+        asyncio.create_task(_refresh_imported_accounts())
         return {
             **result,
-            "refreshed": refresh_result.get("refreshed", 0),
-            "errors": refresh_result.get("errors", []),
-            "items": refresh_result.get("items", result.get("items", [])),
+            "refreshed": 0,
+            "errors": [],
+            "items": account_service.list_accounts(),
         }
 
     @router.delete("/api/accounts")
